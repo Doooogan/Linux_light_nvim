@@ -222,6 +222,29 @@ local function spawn_ticket(fm, occ_date)
     return true
 end
 
+-- Is there already an instance of this master for this occurrence date?
+-- Checks the vault root and done/, so a finished one isn't re-spawned either.
+local function already_spawned(recur_id, occ_date)
+    if not recur_id or recur_id == "" then return false end
+    local files = vim.fn.glob(vault .. "*.md", false, true)
+    vim.list_extend(files, vim.fn.glob(vault .. "done/*.md", false, true))
+    for _, f in ipairs(files) do
+        local rid, sd
+        local fence = 0
+        for line in io.lines(f) do
+            if line:match("^%-%-%-%s*$") then
+                fence = fence + 1
+                if fence >= 2 then break end
+            elseif fence == 1 then
+                rid = rid or line:match("^recur_id:%s*(.-)%s*$")
+                sd = sd or line:match("^start_date:%s*(.-)%s*$")
+            end
+        end
+        if rid == recur_id and sd == occ_date then return true end
+    end
+    return false
+end
+
 -- ---------------------------------------------------------------------
 -- generate(): the lazy hook. Scan masters; for any whose next_date has
 -- arrived/passed, spawn ONE ticket and advance next_date to the next FUTURE
@@ -244,8 +267,11 @@ function R.generate()
                     local weekday = tonumber(fm.weekday)
                     local monthday = tonumber(fm.monthday)
 
-                    -- Spawn ONE instance for the due occurrence.
-                    if spawn_ticket(fm, next_date) then
+                    -- Spawn ONE instance for the due occurrence, unless another
+                    -- device already spawned it (an open instance with this
+                    -- recur_id + start_date exists, e.g. synced from the phone).
+                    if not already_spawned(fm.recur_id, next_date)
+                        and spawn_ticket(fm, next_date) then
                         spawned = spawned + 1
                     end
 
@@ -264,6 +290,16 @@ function R.generate()
     end
 
     if spawned > 0 then
+        -- v2: same per-device event log as zettel_pm.lua / the phone
+        pcall(function()
+            local dev = vim.env.PM_DEVICE or vim.fn.hostname()
+            local fh = io.open(vault .. ".pm_log-" .. dev .. ".jsonl", "a")
+            if fh then
+                fh:write(vim.json.encode({ ts = os.date("%Y-%m-%dT%H:%M:%S"),
+                    device = dev, event = "spawned", count = spawned }) .. "\n")
+                fh:close()
+            end
+        end)
         vim.notify(string.format("Recurring: spawned %d ticket(s).", spawned),
             vim.log.levels.INFO)
     end
@@ -275,7 +311,7 @@ end
 -- ---------------------------------------------------------------------
 local PRIORITIES = { "A", "B", "C" }
 -- Keep this in sync with TAGS in zettel_pm.lua, or edit to taste.
-local TAGS = { "farm", "errands", "home" }
+local TAGS = { "farm", "home", "out", "computer" }  -- v2: places only
 local WEEKDAYS = { "Monday", "Tuesday", "Wednesday", "Thursday",
     "Friday", "Saturday", "Sunday" }
 

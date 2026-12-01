@@ -40,8 +40,8 @@
 --   the agenda filters terminal statuses regardless. "missed" is kept for
 --   post-tracking — it archives alongside "done" but records a slip, not a win.
 --
--- PROMOTION: <leader>zP on a fleeting note -> guided wizard (type, priority,
---   due date, deadline). Transforms IN PLACE (same file, backlinks survive).
+-- PROMOTION: <leader>zP on a fleeting note -> guided wizard (name, type,
+--   priority, place; v2: start date = today, no deadline). Transforms IN PLACE (same file, backlinks survive).
 --   Escape at any prompt aborts; the note stays fleeting, untouched.
 --
 -- ---------------------------------------------------------------------
@@ -107,12 +107,26 @@
 --                  until tomorrow)
 --     dn / dm      done / missed for the item under the cursor
 --                  (on a project: ticks its current step)
+--     dp           progress: worked on it today. Hidden until tomorrow,
+--                  keeps its slot (e.g. "read some of the book")
 --     S            someday: archive it and add its title to someday.md
 --                  (with a link back to the file, so notes aren't lost)
+--     D            make this item wait on another (depends: [[...]]);
+--                  again → add another, or clear. While waiting it leaves
+--                  ACTIVE (⏳ WAITING section); the blocker shows "unblocks".
 --     B            toggle backlog
 --
+--   REVIEW
+--     <leader>zR   weekly review (:PMReview): effort-weighted, what's moving and
+--                  what isn't, deadlines vs goals; reprioritize in place.
+--   DATES
+--     deadline:    only for things that truly must happen by a date (cap
+--                  override, ⚠, red). goal: = "I'd like it by" (🎯, nudges
+--                  refill order a little, never red, never over the cap).
+--     size:        quick | medium | deep (asked when you plan with 'p').
 --   ON A PROJECT / TICKET
 --     ds           someday (same as S in the agenda; archives on close)
+--     dp           progress today (same as dp in the agenda)
 --   ON A PROJECT
 --     <leader>zt   promote the step under the cursor to its own ticket
 --   ON A PROJECT / TICKET
@@ -140,7 +154,10 @@ local PRIORITIES = { "A", "B", "C" }
 -- promotion/batch wizard as a single-choice step, and the agenda cycles
 -- through them with `f` to filter. Keep them short and lowercase.
 -- v2: tags mean PLACE only. Untagged = doable anywhere (never filtered out).
-local TAGS = { "farm", "home", "out", "computer" }
+-- `carry` = bringing things to/from the farm: its own section, outside the
+-- cap, so it doesn't clog the other places (it only matters right before
+-- you leave).
+local TAGS = { "farm", "home", "out", "computer", "carry" }
 
 -- v2: active-list size, and whether free slots fill themselves from `ready`.
 local ACTIVE_CAP = 7
@@ -161,6 +178,23 @@ local function parse_tags(s)
     end
     return out
 end
+
+-- v2: append-only event log, one file per device so syncing never conflicts:
+-- <vault>/.pm_log-<device>.jsonl, one JSON object per line. Same format as
+-- the phone's pm_core.py. Never lets a logging failure break an action.
+local PM_DEVICE = vim.env.PM_DEVICE or vim.fn.hostname()
+local function log_event(event, fields)
+    pcall(function()
+        local rec = { ts = os.date("%Y-%m-%dT%H:%M:%S"), device = PM_DEVICE, event = event }
+        for k, v in pairs(fields or {}) do rec[k] = v end
+        local fh = io.open(vault .. ".pm_log-" .. PM_DEVICE .. ".jsonl", "a")
+        if fh then
+            fh:write(vim.json.encode(rec) .. "\n")
+            fh:close()
+        end
+    end)
+end
+local function stem(file) return vim.fn.fnamemodify(file, ":t:r") end
 
 -- ---------------------------------------------------------------------
 -- Small date helpers (all dates are plain YYYY-MM-DD strings)
@@ -468,14 +502,41 @@ local function collect(show_snoozed)
                     stage = stage,
                     created = fm.created_date or "",
                     parked = fm.parked or "",
+                    progress = fm.progress or "",
+                    goal = fm.goal or "",      -- soft target date ("I'd like this by")
+                    size = fm.size or "",      -- quick | medium | deep
                 }
                 if marker == "project" then
                     item.step, item.waiting = next_step(file)
+                    -- drop a top-level step that just repeats the project name
+                    -- ("Projector Farm Setup > Projector Farm Setup > …")
+                    if item.step then
+                        local first, rest = item.step.text:match("^(.-) > (.+)$")
+                        if first and vim.trim(first):lower() == vim.trim(title):lower() then
+                            item.step.text = rest
+                        end
+                    end
                     -- The current step's place overrides the project's.
                     if item.step and item.step.tag then
                         item.tags = { item.step.tag }
                     end
                 end
+                -- v2: depends: [[a]], [[b]] — blocked until each one is
+                -- done/missed/someday (or its file is gone).
+                item.depends, item.blocked_by = {}, {}
+                for link in (fm.depends or ""):gmatch("%[%[([^%]|]+)") do
+                    local dstem = link:gsub("%.md$", "")
+                    table.insert(item.depends, dstem)
+                    local df = resolve_link(dstem)
+                    if df then
+                        local dfm = read_note(df)
+                        if not is_terminal(dfm) then
+                            table.insert(item.blocked_by,
+                                (dfm.title and dfm.title ~= "") and dfm.title or dstem)
+                        end
+                    end
+                end
+                item.blocked = #item.blocked_by > 0
                 table.insert(items, item)
             end
         end
@@ -493,12 +554,36 @@ local function collect(show_snoozed)
         return a.title < b.title
     end)
 
+    -- Reverse map: what each item unblocks (shown on the blocker).
+    local by_stem = {}
+    for _, it in ipairs(items) do by_stem[stem(it.file)] = it end
+    for _, it in ipairs(items) do
+        if it.blocked then
+            for _, d in ipairs(it.depends) do
+                local blocker = by_stem[d]
+                if blocker then
+                    blocker.unblocks = blocker.unblocks or {}
+                    table.insert(blocker.unblocks, it.title)
+                end
+            end
+        end
+    end
+
     return items, fleeting_unprocessed, fleeting_snoozing
 end
 
--- Items that count toward the cap: active, visible now, not recurring.
+local function is_carry(it)
+    for _, t in ipairs(it.tags or {}) do
+        if t == "carry" then return true end
+    end
+    return false
+end
+
+-- Items that count toward the cap: active, visible now, not recurring, not
+-- carry. (An item marked as progress today still holds its slot.)
 local function counts_toward_cap(it)
     return it.stage == "active" and not it.snoozed and it.recur_id == ""
+        and not is_carry(it) and not it.blocked
 end
 
 -- Refill ordering: each priority level is worth PRIORITY_STEP_DAYS of age,
@@ -542,9 +627,26 @@ local function is_urgent(it)
     return d ~= nil and d <= URGENT_DAYS
 end
 
+-- Goal dates only nudge refill order (never the cap, never red): passed or
+-- within a week = worth one priority level, within two weeks = half a level.
+local function goal_pressure(goal)
+    local y, m, d = (goal or ""):match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+    if not y then return 0 end
+    local days = math.floor((os.time({ year = tonumber(y), month = tonumber(m),
+        day = tonumber(d), hour = 12 }) - os.time()) / 86400 + 0.5)
+    if days <= 7 then return PRIORITY_STEP_DAYS end
+    if days <= 14 then return PRIORITY_STEP_DAYS / 2 end
+    return 0
+end
+
 local function refill_score(it)
     return prio_rank(it.priority) * PRIORITY_STEP_DAYS - age_days(it.created)
+        - goal_pressure(it.goal)
 end
+
+-- Effort points for the review: quick 1 · medium 3 · deep 8.
+local SIZE_POINTS = { quick = 1, medium = 3, deep = 8 }
+local SIZES = { "quick", "medium", "deep" }
 
 -- Fill free ACTIVE slots from `ready` items: projects that have a next step
 -- first, then tickets; within each, by refill_score (priority traded against
@@ -562,23 +664,29 @@ local function refill(items)
 
     -- 1) Deadline pressure: urgent ready items come in regardless of the cap
     --    ('x' still parks one for the day if you really want it gone).
+    --    Ready carry items come in too: they live outside the cap.
     for _, it in ipairs(items) do
         if it.stage == "ready" and not it.snoozed and it.recur_id == ""
-            and it.parked ~= today and is_urgent(it) then
+            and it.parked ~= today and not it.blocked
+            and (is_urgent(it) or is_carry(it)) then
             if set_fm_key(it.file, "stage", "active") then
                 it.stage = "active"
-                n = n + 1
+                if not is_carry(it) then n = n + 1 end
                 pulled = pulled + 1
             end
         end
     end
-    if n >= ACTIVE_CAP then return pulled end
+    if n >= ACTIVE_CAP then
+        if pulled > 0 then log_event("refilled", { count = pulled }) end
+        return pulled
+    end
 
     -- 2) Normal refill up to the cap.
     local cands = {}
     for _, it in ipairs(items) do
         if it.stage == "ready" and not it.snoozed and it.recur_id == ""
             and it.parked ~= today  -- sent back with 'x' today
+            and not it.blocked
             and (it.kind ~= "project" or it.step ~= nil) then
             table.insert(cands, it)
         end
@@ -601,6 +709,7 @@ local function refill(items)
             pulled = pulled + 1
         end
     end
+    if pulled > 0 then log_event("refilled", { count = pulled }) end
     return pulled
 end
 
@@ -750,6 +859,7 @@ local function send_to_someday(file, title)
     table.insert(lines, string.format("- %s  [[%s]]  (%s)", title, stem, today_str()))
     vim.fn.writefile(lines, someday_file)
     finish_ticket(file, "someday")
+    log_event("someday", { id = stem, title = title })
     vim.notify("→ someday: " .. title, vim.log.levels.INFO)
 end
 
@@ -758,6 +868,8 @@ end
 local function complete_item(it, status)
     if it.kind == "ticket" then
         finish_ticket(it.file, status)
+        log_event(status, { id = stem(it.file), title = it.title, via = "agenda",
+            size = it.size })
         vim.notify(string.format("%s: %s", status, it.title), vim.log.levels.INFO)
     elseif it.step then
         if it.step.link_file then
@@ -767,6 +879,8 @@ local function complete_item(it, status)
             set_file_line(it.file, it.step.lnum,
                 (line:gsub("%[%s%]", "[x]", 1)))
         end
+        log_event("step_" .. status, { id = stem(it.file), step = it.step.text, via = "agenda",
+            size = it.size })
         vim.notify("Step done: " .. it.step.text, vim.log.levels.INFO)
     else
         vim.notify("Project has no next step — open it to add one, or set its status.",
@@ -783,10 +897,21 @@ local function plan_item(it, then_activate)
     vim.ui.select({ "Yes", "No" }, { prompt = q }, function(choice)
         if not choice then return end
         if choice == "Yes" then
-            set_fm_key(it.file, "stage", then_activate and "active" or "ready")
-            render_agenda()
+            local q2 = (it.kind == "project") and "How long is a typical work session on it?"
+                or "How big is it?"
+            vim.ui.select({ "quick (minutes)", "medium (about an hour)", "deep (2+ hours)" },
+                { prompt = q2 }, function(sz)
+                    if not sz then return end
+                    local size = sz:match("^(%a+)")
+                    set_fm_key(it.file, "size", size)
+                    set_fm_key(it.file, "stage", then_activate and "active" or "ready")
+                    log_event("broken_down", { id = stem(it.file), result = "single_action",
+                        size = size })
+                    render_agenda()
+                end)
             return
         end
+        log_event("broken_down", { id = stem(it.file), result = "project" })
         if it.kind == "ticket" then
             local lines = vim.fn.readfile(it.file)
             local has_steps = false
@@ -856,7 +981,9 @@ render_agenda = function()
     -- bucket preserves priority order. The cap counts all places; the tag
     -- filter only hides rows.
     local active, recurring, to_plan, backlog, snoozed_items = {}, {}, {}, {}, {}
-    local n_active, n_backlog = 0, 0
+    local carry, waiting = {}, {}
+    local n_active, n_backlog, n_progress = 0, 0, 0
+    local today = today_str()
     for _, it in ipairs(items) do
         if counts_toward_cap(it) then n_active = n_active + 1 end
         if it.stage == "ready" and not it.snoozed and it.recur_id == "" then
@@ -867,6 +994,15 @@ render_agenda = function()
                 table.insert(snoozed_items, it)
             elseif it.recur_id ~= "" then
                 table.insert(recurring, it)
+            elseif it.blocked then
+                -- waiting on something: never in ACTIVE, even if overdue.
+                -- Unplanned ones stay in TO PLAN (with the waiting line).
+                table.insert(it.stage == "needs_breakdown" and to_plan or waiting, it)
+            elseif is_carry(it) and it.stage ~= "needs_breakdown" then
+                table.insert(carry, it)
+            elseif it.stage == "active" and it.progress == today then
+                -- worked on today: keeps its slot, hidden until tomorrow
+                n_progress = n_progress + 1
             elseif it.stage == "active"
                 -- unplanned but due soon/overdue: show it where you'll see it
                 or (it.stage == "needs_breakdown" and is_urgent(it)) then
@@ -906,6 +1042,8 @@ render_agenda = function()
         seg(string.rep(" ", (TITLE_WIDTH - disp_width(disp_title)) + 2), nil)
 
         seg("(" .. prio .. ")", "ZettelPrio")
+        local sz = ({ quick = " q", medium = " m", deep = " d" })[it.size or ""] or "  "
+        seg(sz, "ZettelType")
 
         -- Deadline column: the project's, or its current linked step's.
         local dl = it.deadline
@@ -916,6 +1054,9 @@ render_agenda = function()
         if dl and dl ~= "" then
             dl_text = "⏰ " .. dl
             dl_hl = deadline_hl(dl)
+        elseif it.goal and it.goal ~= "" then
+            dl_text = "🎯 " .. it.goal   -- goal: informational, never red
+            dl_hl = "ZettelType"
         end
         seg("  ", nil)
         seg(pad_to(dl_text, 16), dl_hl)  -- "⏰ 2026-06-10" ~13 cols, pad to 16
@@ -953,7 +1094,19 @@ render_agenda = function()
         line_targets[#lines] = it.file
         row_items[#lines] = it
         table.insert(header_rows, #lines)
-        if it.stage == "needs_breakdown" then
+        if it.blocked then
+            table.insert(lines, "      ⏳ waiting on: " .. table.concat(it.blocked_by, ", "))
+            table.insert(highlights, { #lines - 1, "ZettelSnooze", 0, -1 })
+            line_targets[#lines] = it.file
+            row_items[#lines] = it
+        end
+        if it.unblocks then
+            table.insert(lines, "      🔓 unblocks: " .. table.concat(it.unblocks, ", "))
+            table.insert(highlights, { #lines - 1, "ZettelType", 0, -1 })
+            line_targets[#lines] = it.file
+            row_items[#lines] = it
+        end
+        if it.stage == "needs_breakdown" and is_urgent(it) and not it.blocked then
             table.insert(lines, "      → (due soon, not planned yet — 'p' to plan)")
             table.insert(highlights, { #lines - 1, "ZettelDueSoon", 0, -1 })
             line_targets[#lines] = it.file
@@ -994,10 +1147,20 @@ render_agenda = function()
     emit_section(string.format("ACTIVE %d/%d%s", n_active, ACTIVE_CAP, over), active,
         filter_tag and "(nothing active for this place)"
         or (n_backlog == 0 and "(empty — plan something from TO PLAN with 'p')" or "(none)"))
+    if n_progress > 0 then
+        table.insert(lines, string.format("  (+%d with progress today — back tomorrow)", n_progress))
+        table.insert(highlights, { #lines - 1, "ZettelType", 0, -1 })
+    end
     if #recurring > 0 then
         emit_section("RECURRING", recurring, nil)
     end
+    if #carry > 0 then
+        emit_section("CARRY (to/from the farm)", carry, nil)
+    end
     emit_section("TO PLAN", to_plan, "(none)")
+    if #waiting > 0 then
+        emit_section("WAITING ON SOMETHING", waiting, nil)
+    end
     if show_backlog then
         emit_section("BACKLOG", backlog, "(none)")
     else
@@ -1009,7 +1172,7 @@ render_agenda = function()
         emit_section("SNOOZED", snoozed_items, "(none)")
     end
     table.insert(lines, "")
-    table.insert(lines, "p plan · a activate · x backlog · S someday · dn/dm done/missed · B backlog · z snoozed · f place · r refresh · q quit")
+    table.insert(lines, "p plan · a activate · x backlog · D depends on · S someday · dn/dm/dp done/missed/progress · B backlog · z snoozed · f place · r refresh · q quit")
     table.insert(highlights, { #lines - 1, "ZettelType", 0, -1 })
 
     -- Create or reuse the scratch buffer.
@@ -1092,6 +1255,7 @@ render_agenda = function()
             plan_item(it, true)
         else
             set_fm_key(it.file, "stage", "active")
+            log_event("activated", { id = stem(it.file) })
             render_agenda()
         end
     end), opts)
@@ -1099,6 +1263,7 @@ render_agenda = function()
         set_fm_key(it.file, "stage", "ready")
         -- Keep auto-refill from pulling it straight back in today.
         set_fm_key(it.file, "parked", today_str())
+        log_event("backlogged", { id = stem(it.file) })
         render_agenda()
     end), opts)
     vim.keymap.set("n", "dn", with_item(function(it)
@@ -1106,6 +1271,45 @@ render_agenda = function()
     end), opts)
     vim.keymap.set("n", "dm", with_item(function(it)
         complete_item(it, "missed"); render_agenda()
+    end), opts)
+    -- progress: worked on it today; hide it until tomorrow, keep its slot
+    vim.keymap.set("n", "dp", with_item(function(it)
+        set_fm_key(it.file, "progress", today_str())
+        log_event("progress", { id = stem(it.file), title = it.title, via = "agenda",
+            size = it.size })
+        vim.notify("Progress: " .. it.title .. " (back tomorrow)", vim.log.levels.INFO)
+        render_agenda()
+    end), opts)
+    -- D: make this item wait on another one (or clear its dependencies).
+    vim.keymap.set("n", "D", with_item(function(it)
+        local choices, files = {}, {}
+        if #it.depends > 0 then
+            table.insert(choices, "✕ clear dependencies")
+            table.insert(files, false)
+        end
+        local all = collect(true)
+        for _, o in ipairs(all) do
+            if o.file ~= it.file and o.recur_id == "" then
+                table.insert(choices, o.title)
+                table.insert(files, o.file)
+            end
+        end
+        vim.ui.select(choices, { prompt = "'" .. it.title .. "' waits on:" }, function(_, idx)
+            if not idx then return end
+            if files[idx] == false then
+                set_fm_key(it.file, "depends", "")
+                log_event("depends_cleared", { id = stem(it.file) })
+            else
+                local links = {}
+                for _, d in ipairs(it.depends) do table.insert(links, "[[" .. d .. "]]") end
+                table.insert(links, "[[" .. stem(files[idx]) .. "]]")
+                set_fm_key(it.file, "depends", table.concat(links, ", "))
+                -- a blocked active item gives its slot back
+                if it.stage == "active" then set_fm_key(it.file, "stage", "ready") end
+                log_event("depends", { id = stem(it.file), on = stem(files[idx]) })
+            end
+            render_agenda()
+        end)
     end), opts)
     vim.keymap.set("n", "S", with_item(function(it)
         local what = (it.kind == "project") and "project" or "ticket"
@@ -1150,6 +1354,7 @@ render_agenda = function()
 end
 
 local function open_agenda()
+    log_event("agenda_opened")
     local buf = render_agenda()
     -- Open in current window (swap to a split if you prefer: vim.cmd("vsplit")).
     vim.api.nvim_set_current_buf(buf)
@@ -1230,71 +1435,16 @@ local function run_wizard(default_name, on_complete, on_abort)
                 if not tag_choice then return on_abort() end
                 local tag = (tag_choice == "(none)") and "" or tag_choice
 
-            -- Step 5: due date (start/snooze date)
-            local due_choices = {
-                "Today", "Tomorrow", "In 3 days", "In a week", "Pick a date…",
-            }
-            vim.ui.select(due_choices, { prompt = "Start date:" },
-            function(due_choice)
-                if not due_choice then return on_abort() end
-
-                local function with_due(start_date)
-                    -- Step 6: deadline (hard due-by) with a None option
-                    local dl_choices = {
-                        "None", "Today", "Tomorrow", "In 3 days",
-                        "In a week", "Pick a date…",
-                    }
-                    vim.ui.select(dl_choices, { prompt = "Deadline (hard due-by):" },
-                    function(dl_choice)
-                        if not dl_choice then return on_abort() end
-
-                        local function finish(deadline)
-                            on_complete({
-                                marker_new = marker_new,
-                                name = name,
-                                priority = priority,
-                                start_date = start_date,
-                                deadline = deadline,
-                                tag = tag,
-                            })
-                        end
-
-                        if dl_choice == "None" then
-                            finish("")
-                        elseif dl_choice == "Today" then
-                            finish(today_str())
-                        elseif dl_choice == "Tomorrow" then
-                            finish(offset_date(1))
-                        elseif dl_choice == "In 3 days" then
-                            finish(offset_date(3))
-                        elseif dl_choice == "In a week" then
-                            finish(offset_date(7))
-                        else  -- pick a date
-                            vim.ui.input({ prompt = "Deadline (YYYY-MM-DD): " },
-                            function(input)
-                                if not input or input == "" then return on_abort() end
-                                finish(input)
-                            end)
-                        end
-                    end)
-                end
-
-                if due_choice == "Today" then
-                    with_due(today_str())
-                elseif due_choice == "Tomorrow" then
-                    with_due(offset_date(1))
-                elseif due_choice == "In 3 days" then
-                    with_due(offset_date(3))
-                elseif due_choice == "In a week" then
-                    with_due(offset_date(7))
-                else  -- pick a date
-                    vim.ui.input({ prompt = "Start date (YYYY-MM-DD): " },
-                    function(input)
-                        if not input or input == "" then return on_abort() end
-                        with_due(input)
-                    end)
-                end
-            end)
+            -- v2: no date prompts. New tickets start today with no deadline
+            -- (add a real deadline in the file when there is one).
+            on_complete({
+                marker_new = marker_new,
+                name = name,
+                priority = priority,
+                start_date = today_str(),
+                deadline = "",
+                tag = tag,
+            })
             end)  -- close function(tag_choice)
         end)
     end)
@@ -1406,6 +1556,7 @@ function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline
     vim.cmd("write")
 
     local label = (marker_new == ":project:") and "project" or "ticket"
+    log_event("created", { id = stem(file), title = name, kind = label, via = "promote" })
     vim.notify(string.format("Promoted to %s (priority %s, start %s%s)",
         label, priority, start_date,
         deadline ~= "" and (", deadline " .. deadline) or ""),
@@ -1503,6 +1654,8 @@ local function create_note_file(choice)
     end
     fh:write(content)
     fh:close()
+    log_event("created", { id = stem(path), title = choice.name, via = "batch",
+        kind = (choice.marker_new == ":project:") and "project" or "ticket" })
     return true, vim.fn.fnamemodify(path, ":t")
 end
 
@@ -1642,6 +1795,7 @@ function promote_step()
         { prefix .. "[[" .. base .. "]]" })
     vim.cmd("write")
     safe_edit(vault .. base .. ".md")
+    log_event("promoted", { id = base, title = title, project = proj_stem })
     vim.notify("Step promoted → " .. base, vim.log.levels.INFO)
 end
 
@@ -1685,6 +1839,7 @@ vim.api.nvim_create_autocmd("BufReadPost", {
                 end
                 vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
                 vim.cmd("write")
+                log_event("snoozed", { id = stem(vim.api.nvim_buf_get_name(b)), days = days })
                 vim.notify("Snoozed " .. days .. " day(s) → " .. new_date,
                     vim.log.levels.INFO)
             end
@@ -1713,11 +1868,20 @@ vim.api.nvim_create_autocmd("BufReadPost", {
                 end
                 vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
                 vim.cmd("write")
+                log_event(new_status, { id = stem(vim.api.nvim_buf_get_name(b)), via = "file",
+                    size = read_note(vim.api.nvim_buf_get_name(b)).size })
                 vim.notify("Marked " .. new_status ..
                     " (archives on buffer close)", vim.log.levels.INFO)
             end
             vim.keymap.set("n", "dn", function() mark_status("done") end, opts)
             vim.keymap.set("n", "dm", function() mark_status("missed") end, opts)
+            -- v2: progress today (hidden from the agenda until tomorrow)
+            vim.keymap.set("n", "dp", function()
+                local f = vim.api.nvim_buf_get_name(0)
+                set_fm_key(f, "progress", today_str())
+                log_event("progress", { id = stem(f), via = "file", size = read_note(f).size })
+                vim.notify("Progress logged — back on the list tomorrow", vim.log.levels.INFO)
+            end, opts)
             -- v2: demote to someday (listed in someday.md, archived on close)
             vim.keymap.set("n", "ds", function()
                 local f = vim.api.nvim_buf_get_name(0)
@@ -1735,10 +1899,371 @@ vim.api.nvim_create_autocmd("BufReadPost", {
 })
 
 -- ---------------------------------------------------------------------
+-- v2: WEEKLY REVIEW  (:PMReview, <leader>zR)
+-- ---------------------------------------------------------------------
+-- What's moving, what isn't, and what's due — weighted by effort, not by
+-- how many boxes got ticked. Built from the event logs of every device
+-- (.pm_log-*.jsonl) plus the tickets themselves. Act on it right there:
+--   + / -   priority up / down          g   set a goal date (YYYY-MM-DD or +N days)
+--   s       size (quick/medium/deep)    G   clear the goal
+--   S       someday                     z   snooze 7 days
+--   a / x   activate / back to backlog  <CR> open
+--   r       refresh                     q   close
+-- ---------------------------------------------------------------------
+local review_buf, review_rows = nil, {}
+local review_ns = vim.api.nvim_create_namespace("zettel_review")
+local WORK = { done = true, step_done = true, progress = true }
+
+local function read_events()
+    local ev = {}
+    for _, f in ipairs(vim.fn.glob(vault .. ".pm_log-*.jsonl", false, true)) do
+        for line in io.lines(f) do
+            local ok, e = pcall(vim.json.decode, line)
+            if ok and type(e) == "table" and e.ts then table.insert(ev, e) end
+        end
+    end
+    return ev
+end
+
+local function day_of(ts) return (ts or ""):sub(1, 10) end
+local function days_ago(date)
+    local y, m, d = (date or ""):match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+    if not y then return nil end
+    return math.floor((os.time() - os.time({ year = tonumber(y), month = tonumber(m),
+        day = tonumber(d), hour = 12 })) / 86400 + 0.5)
+end
+local function event_points(e)
+    local p = SIZE_POINTS[e.size or ""]
+    if p then return p end
+    -- unsized: a ticket is probably quick, a project step/session medium
+    return (e.event == "done") and 1 or 3
+end
+
+-- Weekly scores: one row per week (Sunday–Saturday, so the Saturday review
+-- covers the week it ends). Recomputed from the logs every time, so the
+-- history is never lost and needs no extra file.
+--   use    0–100: days you looked (40) + days you got something done (40)
+--          + opened this review that week (20)
+--   effort points (as above), finished = done + steps, deep = deep-sized work,
+--   focus  = focus blocks (h:mm)
+local SCORE_WEEKS = 8
+local AUTO_EVENTS = { spawned = true, refilled = true }
+local function week_start(date)
+    local y, m, d = (date or ""):match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+    if not y then return nil end
+    local t = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+    local wday = os.date("*t", t).wday            -- 1 = Sunday
+    return os.date("%Y-%m-%d", t - (wday - 1) * 86400)
+end
+
+local function weekly_scores(events)
+    local weeks = {}
+    local function wk(date)
+        local ws = week_start(date)
+        if not ws then return nil end
+        weeks[ws] = weeks[ws] or { looked = {}, worked = {}, reviewed = false,
+            pts = 0, finished = 0, deep = 0, focus = 0, fmin = 0 }
+        return weeks[ws]
+    end
+    for _, e in ipairs(events) do
+        local day = day_of(e.ts)
+        local w = wk(day)
+        if w and not AUTO_EVENTS[e.event] then
+            w.looked[day] = true
+            if WORK[e.event] then
+                w.worked[day] = true
+                w.pts = w.pts + event_points(e)
+                if e.event ~= "progress" then w.finished = w.finished + 1 end
+                if e.size == "deep" then w.deep = w.deep + 1 end
+            elseif e.event == "review_opened" then
+                w.reviewed = true
+            elseif e.event == "focus_end" then
+                w.focus, w.fmin = w.focus + 1, w.fmin + (tonumber(e.minutes) or 0)
+            end
+        end
+    end
+    local rows, this = {}, week_start(today_str())
+    for i = 0, SCORE_WEEKS - 1 do
+        local ws = os.date("%Y-%m-%d", os.time({ year = tonumber(this:sub(1, 4)),
+            month = tonumber(this:sub(6, 7)), day = tonumber(this:sub(9, 10)) - 7 * i, hour = 12 }))
+        local w = weeks[ws]
+        if w then
+            local nl, nw = vim.tbl_count(w.looked), vim.tbl_count(w.worked)
+            w.use = math.floor(40 * nl / 7 + 40 * nw / 7 + (w.reviewed and 20 or 0) + 0.5)
+            w.nl, w.nw = nl, nw
+        end
+        table.insert(rows, { start = ws, w = w, current = (i == 0) })
+    end
+    return rows
+end
+
+local open_review  -- forward
+
+local function render_review()
+    local items = collect(true)
+    local events = read_events()
+
+    -- per-id work stats from the logs
+    local stats, wk, prev, wk_done, wk_prog = {}, 0, 0, 0, 0
+    local fb, fmin, fwork, fb_prev = 0, 0, 0, 0   -- focus blocks (phone pomodoro)
+    for _, e in ipairs(events) do
+        local ago = days_ago(day_of(e.ts))
+        if e.event == "focus_end" and ago then
+            if ago < 7 then
+                fb, fmin, fwork = fb + 1, fmin + (tonumber(e.minutes) or 0), fwork + (tonumber(e.done) or 0)
+            elseif ago < 14 then fb_prev = fb_prev + 1 end
+        end
+        if e.id and ago then
+            local st = stats[e.id] or { last = nil, wk = 0, prev = 0, stalls = 0 }
+            stats[e.id] = st
+            if WORK[e.event] then
+                if not st.last or day_of(e.ts) > st.last then st.last = day_of(e.ts) end
+                local pts = event_points(e)
+                if ago < 7 then st.wk = st.wk + pts elseif ago < 14 then st.prev = st.prev + pts end
+            end
+            if (e.event == "snoozed" or e.event == "backlogged") and ago < 28 then
+                st.stalls = st.stalls + 1
+            end
+        end
+        if WORK[e.event] and ago then
+            local pts = event_points(e)
+            if ago < 7 then
+                wk = wk + pts
+                if e.event == "progress" then wk_prog = wk_prog + 1 else wk_done = wk_done + 1 end
+            elseif ago < 14 then prev = prev + pts end
+        end
+    end
+
+    local lines, hls = {}, {}
+    review_rows = {}
+    local function add(text, hl, it)
+        table.insert(lines, text)
+        if hl then table.insert(hls, { #lines - 1, hl }) end
+        if it then review_rows[#lines] = it end
+    end
+    local function stat_of(it) return stats[stem(it.file)] or { wk = 0, prev = 0, stalls = 0 } end
+    local function last_moved(it)
+        local st = stat_of(it)
+        local d = days_ago(st.last or it.created)
+        return d, st.last == nil
+    end
+
+    add(string.format("WEEKLY REVIEW · %s", today_str()), "ZettelSection")
+    add(string.format("Effort this week: %d pts  (last week %d)  ·  %d finished, %d progress sessions",
+        wk, prev, wk_done, wk_prog))
+    add(string.format("Focus blocks: %d  (%dh%02d, %d things done/progressed in them)  ·  last week %d",
+        fb, math.floor(fmin / 60), fmin % 60, fwork, fb_prev))
+    add("pts: quick 1 · medium 3 · deep 8 (unsized: ticket 1, project step 3)", "ZettelType")
+
+    -- weekly scores, newest first
+    local rows = weekly_scores(events)
+    local best = 1
+    for _, r in ipairs(rows) do if r.w and r.w.pts > best then best = r.w.pts end end
+    add(""); add("━━ WEEKLY SCORES ━━", "ZettelSection")
+    add("  week of    use  looked worked rev  effort         done deep  focus", "ZettelType")
+    for _, r in ipairs(rows) do
+        local label = os.date("%b %d", os.time({ year = tonumber(r.start:sub(1, 4)),
+            month = tonumber(r.start:sub(6, 7)), day = tonumber(r.start:sub(9, 10)), hour = 12 }))
+        local w = r.w
+        if not w then
+            add(string.format("  %-9s    –   (no activity)", label), "ZettelType")
+        else
+            local nb = math.floor(10 * w.pts / best + 0.5)
+            local bar = string.rep("█", nb) .. string.rep(" ", 10 - nb)  -- pad by cells, not bytes
+            add(string.format("  %-9s %4d    %d/7    %d/7   %s   %3d %s  %4d %4d  %s%s",
+                label, w.use, w.nl, w.nw, w.reviewed and "✓" or "·", w.pts, bar,
+                w.finished, w.deep,
+                w.focus > 0 and string.format("%d (%d:%02d)", w.focus, math.floor(w.fmin / 60), w.fmin % 60) or "–",
+                r.current and "   ← so far" or ""))
+        end
+    end
+    add("  use = looked 40 + worked 40 + reviewed 20  ·  bar = effort vs best of these weeks", "ZettelType")
+    add(string.rep("─", 72))
+
+    -- 1) real deadlines
+    local dls = {}
+    for _, it in ipairs(items) do
+        local d = it.deadline ~= "" and it.deadline or nil
+        if d and (days_ago(d) or -999) >= -14 then table.insert(dls, it) end
+    end
+    table.sort(dls, function(a, b) return a.deadline < b.deadline end)
+    add(""); add("━━ REAL DEADLINES (next 14 days / passed) ━━", "ZettelSection")
+    if #dls == 0 then add("  (none)") end
+    for _, it in ipairs(dls) do
+        add(string.format("  ⏰ %s  %s", it.deadline, it.title), deadline_hl(it.deadline), it)
+    end
+
+    -- 2) goals passed or coming up
+    local goals = {}
+    for _, it in ipairs(items) do
+        if it.goal ~= "" and (days_ago(it.goal) or -999) >= -14 then table.insert(goals, it) end
+    end
+    table.sort(goals, function(a, b) return a.goal < b.goal end)
+    add(""); add("━━ GOALS (passed or within 14 days) ━━", "ZettelSection")
+    if #goals == 0 then add("  (none)") end
+    for _, it in ipairs(goals) do
+        local ago = days_ago(it.goal)
+        local when = ago > 0 and (ago .. "d past") or ago == 0 and "today" or ("in " .. -ago .. "d")
+        add(string.format("  🎯 %s (%s)  %s", it.goal, when, it.title), nil, it)
+    end
+
+    -- 3) projects, most stale first
+    local projects = {}
+    for _, it in ipairs(items) do
+        if it.kind == "project" and it.recur_id == "" then table.insert(projects, it) end
+    end
+    table.sort(projects, function(a, b)
+        local da, db = last_moved(a), last_moved(b)
+        return (da or 0) > (db or 0)
+    end)
+    add(""); add("━━ PROJECTS (least recently moved first) ━━", "ZettelSection")
+    add("  last moved   this wk / last   prio size  stage", "ZettelType")
+    if #projects == 0 then add("  (none)") end
+    for _, it in ipairs(projects) do
+        local d, never = last_moved(it)
+        local st = stat_of(it)
+        local moved = never and string.format("never (%dd)", d or 0) or (d == 0 and "today" or (d .. "d ago"))
+        local flag = ((d or 0) >= 14) and "  ⚠ stalled" or ""
+        add(string.format("  %-12s %3d / %-3d       (%s) %-6s %-8s %s%s",
+            moved, st.wk, st.prev, it.priority ~= "" and it.priority or "-",
+            it.size ~= "" and it.size or "?",
+            it.snoozed and "snoozed" or ({ needs_breakdown = "to plan", ready = "backlog",
+                active = "active" })[it.stage] or it.stage, it.title, flag),
+            ((d or 0) >= 14) and "ZettelDueSoon" or nil, it)
+        if it.step then
+            add("        → " .. it.step.text, "ZettelType", it)
+        elseif not it.waiting then
+            add("        → (no next action — add a step)", "ZettelDueSoon", it)
+        end
+    end
+
+    -- 4) stuck tickets: old with no work, or stalled repeatedly
+    local stuck = {}
+    for _, it in ipairs(items) do
+        if it.kind == "ticket" and it.recur_id == "" then
+            local d, never = last_moved(it)
+            local st = stat_of(it)
+            if (never and (d or 0) >= 14) or st.stalls >= 2 then
+                table.insert(stuck, { it = it, d = d or 0, stalls = st.stalls })
+            end
+        end
+    end
+    table.sort(stuck, function(a, b) return a.d > b.d end)
+    add(""); add("━━ STUCK TICKETS (14+ days untouched, or snoozed/parked 2+×) ━━", "ZettelSection")
+    if #stuck == 0 then add("  (none)") end
+    for _, s2 in ipairs(stuck) do
+        local it = s2.it
+        add(string.format("  %3dd  (%s) %-6s %s%s", s2.d, it.priority ~= "" and it.priority or "-",
+            it.size ~= "" and it.size or "?", it.title,
+            s2.stalls >= 2 and ("  · snoozed/parked " .. s2.stalls .. "×") or ""), nil, it)
+    end
+
+    -- 5) unsized items, so effort can be weighed next week
+    local unsized = 0
+    for _, it in ipairs(items) do
+        if it.size == "" and it.recur_id == "" and it.stage ~= "needs_breakdown" then
+            unsized = unsized + 1
+        end
+    end
+    add("")
+    if unsized > 0 then
+        add(string.format("%d planned items have no size yet — 's' on any of them.", unsized), "ZettelType")
+    end
+    add("+/- prio · g goal · G clear goal · s size · S someday · z snooze 7d · a activate · x backlog · <CR> open · r · q", "ZettelType")
+
+    if not review_buf or not vim.api.nvim_buf_is_valid(review_buf) then
+        review_buf = vim.api.nvim_create_buf(false, true)
+        vim.api.nvim_buf_set_name(review_buf, "[Review]")
+        vim.bo[review_buf].buftype = "nofile"
+        vim.bo[review_buf].bufhidden = "hide"
+        vim.bo[review_buf].swapfile = false
+    end
+    vim.bo[review_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(review_buf, 0, -1, false, lines)
+    vim.api.nvim_buf_clear_namespace(review_buf, review_ns, 0, -1)
+    for _, h in ipairs(hls) do
+        pcall(vim.api.nvim_buf_add_highlight, review_buf, review_ns, h[2], h[1], 0, -1)
+    end
+    vim.bo[review_buf].modifiable = false
+
+    local o = { buffer = review_buf, silent = true }
+    local function on_item(fn)
+        return function()
+            local it = review_rows[vim.api.nvim_win_get_cursor(0)[1]]
+            if it then fn(it) end
+        end
+    end
+    local order = { "A", "B", "C" }
+    local function bump(it, dir)
+        local i = prio_rank(it.priority)
+        if i > #order then i = #order + 1 end
+        i = math.max(1, math.min(#order, i + dir))
+        set_fm_key(it.file, "priority", order[i])
+        log_event("reprioritized", { id = stem(it.file), priority = order[i], via = "review" })
+        render_review()
+    end
+    vim.keymap.set("n", "+", on_item(function(it) bump(it, -1) end), o)
+    vim.keymap.set("n", "-", on_item(function(it) bump(it, 1) end), o)
+    vim.keymap.set("n", "g", on_item(function(it)
+        vim.ui.input({ prompt = "Goal date for '" .. it.title .. "' (YYYY-MM-DD or +N days): ",
+            default = it.goal }, function(v)
+            if not v or v == "" then return end
+            local n = v:match("^%+(%d+)")
+            if n then v = os.date("%Y-%m-%d", os.time() + tonumber(n) * 86400) end
+            if not v:match("^%d%d%d%d%-%d%d%-%d%d$") then
+                vim.notify("Use YYYY-MM-DD or +N", vim.log.levels.WARN); return
+            end
+            set_fm_key(it.file, "goal", v)
+            log_event("goal_set", { id = stem(it.file), goal = v, via = "review" })
+            render_review()
+        end)
+    end), o)
+    vim.keymap.set("n", "G", on_item(function(it)
+        set_fm_key(it.file, "goal", ""); render_review()
+    end), o)
+    vim.keymap.set("n", "s", on_item(function(it)
+        vim.ui.select(SIZES, { prompt = "Size of '" .. it.title .. "':" }, function(sz)
+            if not sz then return end
+            set_fm_key(it.file, "size", sz); render_review()
+        end)
+    end), o)
+    vim.keymap.set("n", "S", on_item(function(it)
+        send_to_someday(it.file, it.title); render_review()
+    end), o)
+    vim.keymap.set("n", "z", on_item(function(it)
+        set_fm_key(it.file, "start_date", os.date("%Y-%m-%d", os.time() + 7 * 86400))
+        if it.stage == "active" then set_fm_key(it.file, "stage", "ready") end
+        log_event("snoozed", { id = stem(it.file), days = 7, via = "review" })
+        render_review()
+    end), o)
+    vim.keymap.set("n", "a", on_item(function(it)
+        set_fm_key(it.file, "stage", "active")
+        log_event("activated", { id = stem(it.file), via = "review" }); render_review()
+    end), o)
+    vim.keymap.set("n", "x", on_item(function(it)
+        set_fm_key(it.file, "stage", "ready")
+        set_fm_key(it.file, "parked", today_str())
+        log_event("backlogged", { id = stem(it.file), via = "review" }); render_review()
+    end), o)
+    vim.keymap.set("n", "<CR>", on_item(function(it) safe_edit(it.file) end), o)
+    vim.keymap.set("n", "r", function() render_review() end, o)
+    vim.keymap.set("n", "q", function() vim.cmd("bdelete") end, o)
+    return review_buf
+end
+
+open_review = function()
+    log_event("review_opened")
+    local buf = render_review()
+    vim.api.nvim_set_current_buf(buf)
+end
+
+-- ---------------------------------------------------------------------
 -- Top-level command + keymap to open the agenda
 -- ---------------------------------------------------------------------
 vim.api.nvim_create_user_command("Agenda", open_agenda, {})
 vim.keymap.set("n", "<leader>za", open_agenda, { desc = "Open agenda" })
+vim.api.nvim_create_user_command("PMReview", function() open_review() end, {})
+vim.keymap.set("n", "<leader>zR", function() open_review() end, { desc = "Weekly review" })
 
 -- Visual-mode batch capture: run the wizard once per selected line.
 vim.keymap.set("v", "<leader>zb", function()
@@ -1748,6 +2273,9 @@ vim.keymap.set("v", "<leader>zb", function()
 end, { desc = "Batch create tickets/projects from selected lines" })
 
 M.open_agenda = open_agenda
+M.open_review = function() open_review() end
+-- v2: redraw the agenda in place (used by zettel_sync after a pull).
+M.refresh_agenda = function() render_agenda() end
 M.promote_fleeting = promote_fleeting
 M.batch_from_selection = batch_from_selection
 return M
