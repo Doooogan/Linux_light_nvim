@@ -311,7 +311,7 @@ end
 -- ---------------------------------------------------------------------
 local PRIORITIES = { "A", "B", "C" }
 -- Keep this in sync with TAGS in zettel_pm.lua, or edit to taste.
-local TAGS = { "farm", "home", "out", "computer" }  -- v2: places only
+local TAGS = { "farm", "home", "out", "computer", "carry" }  -- v2: places only
 local WEEKDAYS = { "Monday", "Tuesday", "Wednesday", "Thursday",
     "Friday", "Saturday", "Sunday" }
 

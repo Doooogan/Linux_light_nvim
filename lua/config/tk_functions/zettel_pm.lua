@@ -42,6 +42,9 @@
 --
 -- PROMOTION: <leader>zP on a fleeting note -> guided wizard (name, type,
 --   priority, place; v2: start date = today, no deadline). Transforms IN PLACE (same file, backlinks survive).
+--   v2.1: a ticket then gets "One physical action you could do now?"
+--   (Yes → size → straight to ACTIVE; Not yet/Esc → TO PLAN), and a project
+--   gets "First step" (blank = write it later). Same wizard for zct and zb.
 --   Escape at any prompt aborts; the note stays fleeting, untouched.
 --
 -- ---------------------------------------------------------------------
@@ -49,7 +52,8 @@
 -- ---------------------------------------------------------------------
 --   GLOBAL
 --     <leader>za   open the agenda (also :Agenda)
---     <leader>zr   new recurring ticket (master note; also :RecurNew)
+--     <leader>zct  new ticket / project / shopping item (also :PMNew)
+--     <leader>zcr  new recurring ticket (master note; also :RecurNew)
 --                  [requires the companion zettel_recur.lua module]
 --
 --   IN THE AGENDA BUFFER
@@ -119,6 +123,10 @@
 --   REVIEW
 --     <leader>zR   weekly review (:PMReview): effort-weighted, what's moving and
 --                  what isn't, deadlines vs goals; reprioritize in place.
+--     b            (in the review) backfill: log work the agenda never saw
+--                  (name → size → when). Also "Already did it" in the wizard.
+--                  Goes straight to done/ with retro: true; counts toward
+--                  effort/done, not toward the "use" score.
 --   DATES
 --     deadline:    only for things that truly must happen by a date (cap
 --                  override, ⚠, red). goal: = "I'd like it by" (🎯, nudges
@@ -846,6 +854,48 @@ local function finish_ticket(file, status)
     end
 end
 
+-- ---------------------------------------------------------------------
+-- v2.2: backfill ("already did it"). Work the agenda never saw: a ticket
+-- written straight to done/ plus one `done` event with retro = true, dated
+-- the day you did it. It counts toward effort/done in the review, but not
+-- toward "use" (looked/worked days), since the list wasn't involved.
+-- ---------------------------------------------------------------------
+-- "" → today · "3" or "-3" → 3 days ago · "YYYY-MM-DD" → that day
+local function parse_when(s)
+    s = vim.trim(s or "")
+    if s == "" then return today_str() end
+    local n = s:match("^%-?(%d+)$")
+    if n then return offset_date(-tonumber(n)) end
+    if s:match("^%d%d%d%d%-%d%d%-%d%d$") then return s end
+    return nil
+end
+
+local function log_retro_done(id, title, size, date, via)
+    log_event("done", { id = id, title = title, size = size or "", retro = true,
+        ts = date .. "T12:00:00", via = via })
+end
+
+-- Prompts size + when, then calls cb(size, date). Esc (or a date it can't
+-- read) calls on_cancel instead, if given.
+local function ask_size_and_when(cb, on_cancel)
+    on_cancel = on_cancel or function() end
+    vim.ui.select({ "quick (minutes)", "medium (about an hour)", "deep (2+ hours)" },
+        { prompt = "How big was it?" },
+    function(sz)
+        if not sz then return on_cancel() end
+        vim.ui.input({ prompt = "When? (blank = today, N = days ago, or YYYY-MM-DD): " },
+        function(w)
+            if w == nil then return on_cancel() end
+            local date = parse_when(w)
+            if not date then
+                vim.notify("Didn't understand '" .. w .. "' as a date.", vim.log.levels.WARN)
+                return on_cancel()
+            end
+            cb(sz:match("^(%a+)"), date)
+        end)
+    end)
+end
+
 -- Demote to someday: status `someday`, a line in someday.md linking the
 -- archived file (body notes are kept there), then archive like done.
 local function send_to_someday(file, title)
@@ -1437,14 +1487,57 @@ local function run_wizard(default_name, on_complete, on_abort)
 
             -- v2: no date prompts. New tickets start today with no deadline
             -- (add a real deadline in the file when there is one).
-            on_complete({
-                marker_new = marker_new,
-                name = name,
-                priority = priority,
-                start_date = today_str(),
-                deadline = "",
-                tag = tag,
-            })
+            local function finish(extra)
+                local choice = {
+                    marker_new = marker_new,
+                    name = name,
+                    priority = priority,
+                    start_date = today_str(),
+                    deadline = "",
+                    tag = tag,
+                }
+                for k, v in pairs(extra or {}) do choice[k] = v end
+                on_complete(choice)
+            end
+
+            -- Step 5 (v2.1). Esc here never loses the capture: it just
+            -- falls back to the old behaviour (TO PLAN / no first step).
+            if marker_new == ":project:" then
+                -- A real first step, so the project doesn't open on
+                -- "- [ ] <its own name>" (the "Deck" problem).
+                vim.ui.input({ prompt = "First step (a physical action; blank = write later): " },
+                function(step)
+                    step = step and vim.trim(step) or ""
+                    finish({ first_step = step })
+                end)
+                return
+            end
+
+            -- Same question as the phone's Capture widget.
+            vim.ui.select({ "Yes - put it on the list", "Not yet - plan it later",
+                    "Already did it - just log it" },
+                { prompt = "One physical action you could do now?" },
+            function(ready)
+                if ready and ready:match("^Already") then
+                    -- v2.2 backfill: Esc here falls back to TO PLAN, so the
+                    -- capture is never lost (and batch mode moves on).
+                    ask_size_and_when(function(size, date)
+                        finish({ retro = true, size = size, done_date = date })
+                    end, function()
+                        vim.notify("Not logged as done; sent to TO PLAN.", vim.log.levels.INFO)
+                        finish({ now = false })
+                    end)
+                    return
+                end
+                if not ready or not ready:match("^Yes") then
+                    return finish({ now = false })
+                end
+                vim.ui.select({ "quick (minutes)", "medium (about an hour)", "deep (2+ hours)" },
+                    { prompt = "How big is it?" },
+                function(sz)
+                    finish({ now = true, size = sz and sz:match("^(%a+)") or "" })
+                end)
+            end)
             end)  -- close function(tag_choice)
         end)
     end)
@@ -1474,14 +1567,16 @@ local function promote_fleeting()
             return
         end
         apply_promotion(bufnr, file, choice.marker_new, choice.priority,
-            choice.start_date, choice.deadline, choice.name, choice.tag)
+            choice.start_date, choice.deadline, choice.name, choice.tag, choice)
     end)
 end
 
 -- Transform the buffer in place: keep title/created_date/start_date/snooze_count,
 -- add status/priority/deadline, swap the marker, seed a Steps section for
 -- projects. Writes the file.
-function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline, name, tag)
+-- `extra` (optional) carries the wizard's v2.1 answers: now, size, first_step.
+function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline, name, tag, extra)
+    extra = extra or {}
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
 
     -- Locate frontmatter fences.
@@ -1512,15 +1607,18 @@ function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline
     end
 
     set_key("title", name)
-    set_key("status", "todo")
+    set_key("status", extra.retro and "done" or "todo")
     set_key("priority", priority)
     set_key("start_date", start_date)
     set_key("deadline", deadline)
     set_key("tags", (tag and tag ~= "") and (":" .. tag .. ":") or "")
-    -- v2: every new ticket/project starts unplanned (breakdown happens later,
-    -- from the agenda's TO PLAN section, never at capture).
-    set_key("stage", "needs_breakdown")
+    -- v2: new items start unplanned (breakdown happens later, from the
+    -- agenda's TO PLAN section). v2.1: a ticket you called "one physical
+    -- action you could do now" goes straight to ACTIVE, like the phone.
+    set_key("stage", (extra.now or extra.retro) and "active" or "needs_breakdown")
     set_key("project", "")
+    if extra.size and extra.size ~= "" then set_key("size", extra.size) end
+    if extra.retro then set_key("retro", "true") end
     -- ensure snooze_count exists
     set_key("snooze_count",
         (function()
@@ -1548,7 +1646,7 @@ function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline
             table.insert(lines, "")
             table.insert(lines, "## Steps")
             table.insert(lines, "")
-            table.insert(lines, "- [ ] ")
+            table.insert(lines, "- [ ] " .. (extra.first_step or ""))
         end
     end
 
@@ -1556,9 +1654,20 @@ function apply_promotion(bufnr, file, marker_new, priority, start_date, deadline
     vim.cmd("write")
 
     local label = (marker_new == ":project:") and "project" or "ticket"
+    if extra.retro then
+        -- archived to done/ by the BufUnload autocmd when you leave the buffer
+        log_retro_done(stem(file), name, extra.size, extra.done_date, "promote")
+        vim.notify("Logged as done (" .. extra.done_date .. "): " .. name, vim.log.levels.INFO)
+        return
+    end
     log_event("created", { id = stem(file), title = name, kind = label, via = "promote" })
-    vim.notify(string.format("Promoted to %s (priority %s, start %s%s)",
-        label, priority, start_date,
+    if extra.now then
+        log_event("broken_down", { id = stem(file), result = "single_action",
+            via = "promote", size = extra.size or "" })
+        log_event("activated", { id = stem(file), via = "promote" })
+    end
+    vim.notify(string.format("Promoted to %s%s (priority %s, start %s%s)",
+        label, extra.now and ", on the list" or "", priority, start_date,
         deadline ~= "" and (", deadline " .. deadline) or ""),
         vim.log.levels.INFO)
 end
@@ -1602,15 +1711,21 @@ local function slugify(s)
     return (s:gsub("%s+", "-"):gsub("[^%w%-]", ""):lower())
 end
 
-local function create_note_file(choice)
-    local date = today_str()
+local function create_note_file(choice, via)
+    via = via or "batch"
+    -- v2.2: a backfilled item is written straight into done/, dated the day
+    -- it was done.
+    local retro = choice.retro
+    local date = retro and choice.done_date or today_str()
+    local dir = retro and done_dir or vault
+    if retro and vim.fn.isdirectory(done_dir) == 0 then vim.fn.mkdir(done_dir, "p") end
     local slug = slugify(choice.name)
     if slug == "" then slug = "untitled" end
     local base = date .. "_" .. slug
-    local path = vault .. base .. ".md"
+    local path = dir .. base .. ".md"
     -- Avoid clobbering an existing file of the same name.
     if vim.fn.filereadable(path) == 1 then
-        path = vault .. base .. "_" .. os.date("%H%M%S") .. ".md"
+        path = dir .. base .. "_" .. os.date("%H%M%S") .. ".md"
     end
 
     local body
@@ -1621,7 +1736,8 @@ local function create_note_file(choice)
             "",
             "## Steps",
             "",
-            "- [ ] " .. choice.name,
+            -- v2.1: the wizard's first step, not the project's own name
+            "- [ ] " .. (choice.first_step or ""),
         }
     else
         body = {
@@ -1631,21 +1747,24 @@ local function create_note_file(choice)
         }
     end
 
-    local content = table.concat(vim.list_extend({
+    local header = {
         "---",
         "title: " .. choice.name,
         "created_date: " .. date,
-        "status: todo",
+        "status: " .. (retro and "done" or "todo"),
         "priority: " .. choice.priority,
         "start_date: " .. choice.start_date,
         "deadline: " .. choice.deadline,
         "tags: " .. ((choice.tag and choice.tag ~= "")
             and (":" .. choice.tag .. ":") or ""),
         "snooze_count: 0",
-        "stage: needs_breakdown",
+        "stage: " .. ((choice.now or retro) and "active" or "needs_breakdown"),
         "project:",
-        "---",
-    }, body), "\n")
+        "size: " .. (choice.size or ""),
+    }
+    if retro then table.insert(header, "retro: true") end
+    table.insert(header, "---")
+    local content = table.concat(vim.list_extend(header, body), "\n")
 
     local fh = io.open(path, "w")
     if not fh then
@@ -1654,8 +1773,17 @@ local function create_note_file(choice)
     end
     fh:write(content)
     fh:close()
-    log_event("created", { id = stem(path), title = choice.name, via = "batch",
+    if retro then
+        log_retro_done(stem(path), choice.name, choice.size, date, via)
+        return true, vim.fn.fnamemodify(path, ":t")
+    end
+    log_event("created", { id = stem(path), title = choice.name, via = via,
         kind = (choice.marker_new == ":project:") and "project" or "ticket" })
+    if choice.now then
+        log_event("broken_down", { id = stem(path), result = "single_action",
+            via = via, size = choice.size or "" })
+        log_event("activated", { id = stem(path), via = via })
+    end
     return true, vim.fn.fnamemodify(path, ":t")
 end
 
@@ -1709,7 +1837,10 @@ local function batch_from_lines(lines)
                     created = created + 1
                     local label = (choice.marker_new == ":project:")
                         and "project" or "ticket"
-                    vim.notify(string.format("Created %s: %s", label, name),
+                    vim.notify(choice.retro
+                        and ("Logged as done (" .. choice.done_date .. "): " .. choice.name)
+                        or string.format("Created %s%s: %s", label,
+                            choice.now and " (on the list)" or "", name),
                         vim.log.levels.INFO)
                 end
                 vim.schedule(function() process(idx + 1) end)
@@ -1734,6 +1865,36 @@ local function batch_from_selection()
     if s > e then s, e = e, s end
     local lines = vim.api.nvim_buf_get_lines(0, s - 1, e, false)
     batch_from_lines(lines)
+end
+
+-- ---------------------------------------------------------------------
+-- v2.1: new ticket / project / shopping item from scratch, no selection or
+-- fleeting note needed (<leader>zct, :PMNew). Same wizard as zP / zb.
+-- ---------------------------------------------------------------------
+local function new_item()
+    run_wizard(nil, function(choice)
+        if choice.marker_new == ":shopping:" then
+            if append_shopping(choice.name) then
+                vim.notify("Added to shopping list: " .. choice.name, vim.log.levels.INFO)
+            end
+            return
+        end
+        local ok, name = create_note_file(choice, "new")
+        if not ok then return end
+        local label = (choice.marker_new == ":project:") and "project" or "ticket"
+        vim.notify(choice.retro
+            and ("Logged as done (" .. choice.done_date .. "): " .. choice.name)
+            or string.format("Created %s%s: %s", label,
+                choice.now and " (on the list)" or "", name), vim.log.levels.INFO)
+        -- redraw the agenda if it's open, so the new item shows right away
+        if agenda_buf and vim.api.nvim_buf_is_valid(agenda_buf) then
+            pcall(render_agenda)
+        end
+        -- a project with no first step opens so you can write the steps
+        if choice.marker_new == ":project:" and (choice.first_step or "") == "" then
+            if safe_edit(vault .. name) then vim.cmd("normal! G$") end
+        end
+    end)
 end
 
 -- ---------------------------------------------------------------------
@@ -1962,16 +2123,18 @@ local function weekly_scores(events)
         local ws = week_start(date)
         if not ws then return nil end
         weeks[ws] = weeks[ws] or { looked = {}, worked = {}, reviewed = false,
-            pts = 0, finished = 0, deep = 0, focus = 0, fmin = 0 }
+            pts = 0, finished = 0, deep = 0, focus = 0, fmin = 0, bf = 0 }
         return weeks[ws]
     end
     for _, e in ipairs(events) do
         local day = day_of(e.ts)
         local w = wk(day)
         if w and not AUTO_EVENTS[e.event] then
-            w.looked[day] = true
+            -- v2.2: backfilled work (retro) counts for effort/done, but you
+            -- weren't using the list that day, so not for looked/worked.
+            if not e.retro then w.looked[day] = true end
             if WORK[e.event] then
-                w.worked[day] = true
+                if e.retro then w.bf = w.bf + 1 else w.worked[day] = true end
                 w.pts = w.pts + event_points(e)
                 if e.event ~= "progress" then w.finished = w.finished + 1 end
                 if e.size == "deep" then w.deep = w.deep + 1 end
@@ -2060,7 +2223,7 @@ local function render_review()
     local best = 1
     for _, r in ipairs(rows) do if r.w and r.w.pts > best then best = r.w.pts end end
     add(""); add("━━ WEEKLY SCORES ━━", "ZettelSection")
-    add("  week of    use  looked worked rev  effort         done deep  focus", "ZettelType")
+    add("  week of    use  looked worked rev  effort         done (bf) deep  focus", "ZettelType")
     for _, r in ipairs(rows) do
         local label = os.date("%b %d", os.time({ year = tonumber(r.start:sub(1, 4)),
             month = tonumber(r.start:sub(6, 7)), day = tonumber(r.start:sub(9, 10)), hour = 12 }))
@@ -2070,14 +2233,15 @@ local function render_review()
         else
             local nb = math.floor(10 * w.pts / best + 0.5)
             local bar = string.rep("█", nb) .. string.rep(" ", 10 - nb)  -- pad by cells, not bytes
-            add(string.format("  %-9s %4d    %d/7    %d/7   %s   %3d %s  %4d %4d  %s%s",
+            add(string.format("  %-9s %4d    %d/7    %d/7   %s   %3d %s  %4d %-4s %4d  %s%s",
                 label, w.use, w.nl, w.nw, w.reviewed and "✓" or "·", w.pts, bar,
-                w.finished, w.deep,
+                w.finished, w.bf > 0 and ("(" .. w.bf .. ")") or "", w.deep,
                 w.focus > 0 and string.format("%d (%d:%02d)", w.focus, math.floor(w.fmin / 60), w.fmin % 60) or "–",
                 r.current and "   ← so far" or ""))
         end
     end
     add("  use = looked 40 + worked 40 + reviewed 20  ·  bar = effort vs best of these weeks", "ZettelType")
+    add("  (bf) = backfilled: counted in effort/done, not in use.  b = backfill work the agenda didn't see", "ZettelType")
     add(string.rep("─", 72))
 
     -- 1) real deadlines
@@ -2169,7 +2333,7 @@ local function render_review()
     if unsized > 0 then
         add(string.format("%d planned items have no size yet — 's' on any of them.", unsized), "ZettelType")
     end
-    add("+/- prio · g goal · G clear goal · s size · S someday · z snooze 7d · a activate · x backlog · <CR> open · r · q", "ZettelType")
+    add("+/- prio · g goal · G clear goal · s size · S someday · z snooze 7d · a activate · x backlog · b backfill · <CR> open · r · q", "ZettelType")
 
     if not review_buf or not vim.api.nvim_buf_is_valid(review_buf) then
         review_buf = vim.api.nvim_create_buf(false, true)
@@ -2245,6 +2409,22 @@ local function render_review()
         set_fm_key(it.file, "parked", today_str())
         log_event("backlogged", { id = stem(it.file), via = "review" }); render_review()
     end), o)
+    -- v2.2: backfill work the agenda never saw (name → size → when)
+    vim.keymap.set("n", "b", function()
+        vim.ui.input({ prompt = "What did you do? " }, function(name)
+            if not name or vim.trim(name) == "" then return end
+            name = vim.trim(name)
+            ask_size_and_when(function(size, date)
+                local ok = create_note_file({ marker_new = ":ticket:", name = name,
+                    priority = "B", start_date = date, deadline = "", tag = "",
+                    retro = true, size = size, done_date = date }, "review")
+                if ok then
+                    vim.notify("Logged as done (" .. date .. "): " .. name, vim.log.levels.INFO)
+                end
+                render_review()
+            end)
+        end)
+    end, o)
     vim.keymap.set("n", "<CR>", on_item(function(it) safe_edit(it.file) end), o)
     vim.keymap.set("n", "r", function() render_review() end, o)
     vim.keymap.set("n", "q", function() vim.cmd("bdelete") end, o)
@@ -2265,6 +2445,11 @@ vim.keymap.set("n", "<leader>za", open_agenda, { desc = "Open agenda" })
 vim.api.nvim_create_user_command("PMReview", function() open_review() end, {})
 vim.keymap.set("n", "<leader>zR", function() open_review() end, { desc = "Weekly review" })
 
+-- v2.1: new ticket/project from scratch.
+vim.api.nvim_create_user_command("PMNew", function() new_item() end, {})
+vim.keymap.set("n", "<leader>zct", function() new_item() end,
+    { desc = "New ticket / project / shopping item" })
+
 -- Visual-mode batch capture: run the wizard once per selected line.
 vim.keymap.set("v", "<leader>zb", function()
     -- Leave visual mode first so the '< '> marks are set, then run.
@@ -2278,4 +2463,5 @@ M.open_review = function() open_review() end
 M.refresh_agenda = function() render_agenda() end
 M.promote_fleeting = promote_fleeting
 M.batch_from_selection = batch_from_selection
+M.new_item = new_item
 return M
